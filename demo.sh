@@ -13,9 +13,23 @@ wait_up() {
   echo "timeout waiting for $1"; exit 1
 }
 
-echo "=== waiting for alice and bob ==="
+wait_bootstrap() {
+  for i in {1..30}; do
+    if curl -s $1/status | python3 -c 'import sys,json; sys.exit(0 if json.load(sys.stdin).get("bootstrapped") else 1)' 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "timeout waiting for $1 to bootstrap"; exit 1
+}
+
+echo "=== waiting for alice and bob to be up ==="
 wait_up $ALICE
 wait_up $BOB
+
+echo "=== waiting for both to bootstrap the chain ==="
+wait_bootstrap $ALICE
+wait_bootstrap $BOB
 
 echo
 echo "=== status (both should now see each other) ==="
@@ -35,8 +49,14 @@ curl -s -XPOST $BOB/action -H 'content-type: application/json' \
 
 echo
 echo "=== 3. alice proposes a CLOCKS block (produces a commitment) ==="
-CMT=$(curl -s -XPOST $ALICE/action -H 'content-type: application/json' \
-  -d '{"event_type": 1, "events": ["pay by height 10"], "produces_commit": true}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["produces"])')
+CLOCKS_RESP=$(curl -s -XPOST $ALICE/action -H 'content-type: application/json' \
+  -d '{"event_type": 1, "events": ["pay by height 10"], "produces_commit": true}')
+echo "$CLOCKS_RESP" | python3 -m json.tool
+CMT=$(echo "$CLOCKS_RESP" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("produces") or "")')
+if [ -z "$CMT" ]; then
+  echo "ERROR: CLOCKS block did not produce a commitment id; aborting"
+  exit 1
+fi
 echo "   commitment id: $CMT"
 
 echo
