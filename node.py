@@ -17,7 +17,7 @@ import os, json, base64, time, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from urllib.error import URLError
-from threading import Lock
+from threading import Lock, Thread
 from pathlib import Path
 from typing import Optional
 
@@ -63,6 +63,7 @@ CHAIN: list = []   # list of Block
 MY_EPOCH = 0        # author_epoch counter for THIS node, across any chain
 
 def _peer_pubkey_fetch() -> Optional[bytes]:
+    """Called from the background bootstrap thread only. Never under LOCK."""
     if not PEER_URL:
         return None
     try:
@@ -70,18 +71,20 @@ def _peer_pubkey_fetch() -> Optional[bytes]:
             d = json.loads(r.read().decode())
             return bytes.fromhex(d['pubkey'])
     except Exception as e:
-        print(f'[{MY_NAME}] cannot reach peer: {e}')
         return None
 
-def _bootstrap_state_if_ready():
+def _bootstrap_loop():
+    """Background thread. Tries every 2s to fetch peer's pubkey and build genesis state."""
     global STATE
-    if STATE is not None:
-        return
-    pk2 = _peer_pubkey_fetch()
-    if pk2 is None:
-        return
-    STATE = State.genesis([PK, pk2])
-    print(f'[{MY_NAME}] chain bootstrapped with {pk2.hex()[:16]}..., chain_id={STATE.chain_id.hex()}')
+    while STATE is None:
+        pk2 = _peer_pubkey_fetch()
+        if pk2 is not None:
+            with LOCK:
+                if STATE is None:  # double-check under lock
+                    STATE = State.genesis([PK, pk2])
+                    print(f'[{MY_NAME}] chain bootstrapped with {pk2.hex()[:16]}..., chain_id={STATE.chain_id.hex()}')
+            return
+        time.sleep(2)
 
 # ---------- Block construction ----------
 def build_block(event_type: int, events: list, consumes: bytes = b'\x00'*32, produces_commit: bool = False) -> Block:
@@ -149,8 +152,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/status':
+            # Thin read, never blocks on peer. Bootstrap is on a background thread.
             with LOCK:
-                _bootstrap_state_if_ready()
                 return self._json(200, {
                     'name': MY_NAME,
                     'pubkey': PK_HEX,
@@ -160,6 +163,7 @@ class H(BaseHTTPRequestHandler):
                     'open': [b.hex() for b in (STATE.open_ if STATE else [])],
                     'ever': len(STATE.ever) if STATE else 0,
                     'my_epoch': MY_EPOCH,
+                    'bootstrapped': STATE is not None,
                 })
         if self.path == '/chain':
             with LOCK:
@@ -177,7 +181,6 @@ class H(BaseHTTPRequestHandler):
         if self.path == '/propose':
             # peer sends a block they want us to co-sign
             with LOCK:
-                _bootstrap_state_if_ready()
                 if STATE is None:
                     return self._json(503, {'error': 'no state yet'})
                 block = Block.from_wire(payload['block'])
@@ -194,7 +197,6 @@ class H(BaseHTTPRequestHandler):
         if self.path == '/submit':
             # peer (or self) submits a fully-signed block
             with LOCK:
-                _bootstrap_state_if_ready()
                 if STATE is None:
                     return self._json(503, {'error': 'no state yet'})
                 block = Block.from_wire(payload['block'])
@@ -209,9 +211,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == '/action':
             # operator triggers us to propose a block
             with LOCK:
-                _bootstrap_state_if_ready()
                 if STATE is None:
-                    return self._json(503, {'error': 'no state yet; peer unreachable'})
+                    return self._json(503, {'error': 'no state yet; peer unreachable (background bootstrap still trying)'})
                 event_type = payload.get('event_type', HOME)
                 events = [e.encode() for e in payload.get('events', [])]
                 consumes_hex = payload.get('consumes', '00'*32)
@@ -243,6 +244,8 @@ class H(BaseHTTPRequestHandler):
         return self._json(404, {'error': 'not found'})
 
 def main():
+    # Start the bootstrap thread first; it will keep trying until the peer answers.
+    Thread(target=_bootstrap_loop, daemon=True).start()
     server = ThreadingHTTPServer(('0.0.0.0', LISTEN_PORT), H)
     print(f'[{MY_NAME}] listening on :{LISTEN_PORT}')
     server.serve_forever()
