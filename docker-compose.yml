@@ -4,6 +4,7 @@ services:
     environment:
       DARMIYAN_NAME: alice
       DARMIYAN_PORT: 7777
+      DARMIYAN_BYZANTINE: "${DARMIYAN_BYZANTINE:-0}"
       DARMIYAN_PEER_URL: http://bob:7777
       DARMIYAN_KEY_DIR: /data
     volumes:

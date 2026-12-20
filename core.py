@@ -192,7 +192,13 @@ class State:
         )
 
 # ------------------------- Validity (rules 1..11 from §6 of the paper) -------------------------
-def validate(state: State, block: Block) -> Tuple[bool, str]:
+def validate(state: State, block: Block, signature_check: str = 'all') -> Tuple[bool, str]:
+    """signature_check:
+         'all'    every cosigner's signature must verify (appending a finished block)
+         'author' only the author's signature must verify (deciding whether to co-sign)
+         'none'   no signatures yet (deciding whether this node may sign at all)
+       The other ten rules are identical in all three modes, which is the point:
+       a signature must mean 'I checked this against my state', not 'I received it'."""
     # 1. chain_id matches
     if block.chain_id != state.chain_id:
         return False, 'rule-1: chain_id mismatch'
@@ -218,14 +224,17 @@ def validate(state: State, block: Block) -> Tuple[bool, str]:
     # 7. header recomputes to the same bytes
     #    (built from fields; if they don't match whatever we were given, signatures would already fail)
     # 8. signature set matches cosigner set and each verifies against digest
-    if len(block.signatures) != len(block.cosigners):
-        return False, 'rule-8a: signature count mismatch'
-    dig = block.digest()
-    for pk, sig in zip(block.cosigners, block.signatures):
-        try:
-            ed25519.Ed25519PublicKey.from_public_bytes(pk).verify(sig, dig)
-        except Exception:
-            return False, 'rule-8b: signature verify failed'
+    if signature_check != 'none':
+        if len(block.signatures) != len(block.cosigners):
+            return False, 'rule-8a: signature count mismatch'
+        dig = block.digest()
+        want = block.cosigners if signature_check == 'all' else [block.author]
+        for pk in want:
+            sig = block.signatures[block.cosigners.index(pk)]
+            try:
+                ed25519.Ed25519PublicKey.from_public_bytes(pk).verify(sig, dig)
+            except Exception:
+                return False, 'rule-8b: signature verify failed'
     # 9. event type rules
     zeros = b'\x00' * 32
     et = block.event_type

@@ -20,6 +20,7 @@ from urllib.error import URLError
 from threading import Lock, Thread
 from pathlib import Path
 from typing import Optional
+import fraud
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
@@ -61,6 +62,8 @@ LOCK = Lock()
 STATE: Optional[State] = None
 CHAIN: list = []   # list of Block
 MY_EPOCH = 0        # author_epoch counter for THIS node, across any chain
+SIGNED: dict = {}   # every position this node has already put its name to
+BYZANTINE = os.environ.get('DARMIYAN_BYZANTINE', '') == '1'   # demo only: lets this node equivocate
 
 def _peer_pubkey_fetch() -> Optional[bytes]:
     """Called from the background bootstrap thread only. Never under LOCK."""
@@ -86,11 +89,26 @@ def _bootstrap_loop():
             return
         time.sleep(2)
 
+# ---------- Never sign twice at one position ----------
+def _claim_position(block) -> tuple:
+    """The two predicates the fraud proofs fire on. An honest node must be
+    structurally incapable of producing a second signature at either one, so the
+    proofs can only ever convict a node that was tampered with."""
+    dig = block.digest()
+    keys = [('author_seq', block.chain_id, block.author, block.author_seq),
+            ('position',   block.chain_id, block.height, block.prev_head)]
+    for k in keys:
+        prev = SIGNED.get(k)
+        if prev is not None and prev != dig:
+            return False, f'refusing to sign a second block at the same {k[0]}'
+    for k in keys:
+        SIGNED[k] = dig
+    return True, 'ok'
+
 # ---------- Block construction ----------
 def build_block(event_type: int, events: list, consumes: bytes = b'\x00'*32, produces_commit: bool = False) -> Block:
     assert STATE is not None, 'no state'
     global MY_EPOCH
-    MY_EPOCH += 1
     cosigners = sorted(STATE.pubkeys)
     author_seq = STATE.seq.get(PK, 0) + 1
     produces = b'\x00'*32
@@ -104,17 +122,26 @@ def build_block(event_type: int, events: list, consumes: bytes = b'\x00'*32, pro
         event_type=event_type,
         author=PK,
         author_seq=author_seq,
-        author_epoch=MY_EPOCH,
+        author_epoch=MY_EPOCH + 1,
         cosigners=cosigners,
         consumes=consumes,
         produces=produces,
         merkle_root=root,
         events=events,
         event_count=len(events),
-        note=f'from {MY_NAME} at epoch {MY_EPOCH}'.encode(),
+        note=f'from {MY_NAME} at epoch {MY_EPOCH + 1}'.encode(),
     )
-    # author self-signs
-    sks = {PK: SK}
+    # Validate BEFORE signing. A block that cannot be appended must never be
+    # signed: a signed block that is not in the chain is indistinguishable from
+    # an equivocation, and the next proposal would reuse its author_seq.
+    ok, why = validate(STATE, block, signature_check='none')
+    if not ok:
+        raise ValueError(why)
+    if not BYZANTINE:
+        ok, why = _claim_position(block)
+        if not ok:
+            raise ValueError(why)
+    MY_EPOCH += 1              # only an actually-signed block spends an epoch
     block.signatures = [SK.sign(block.digest()) if pk == PK else b'\x00'*64 for pk in cosigners]
     return block
 
@@ -187,12 +214,46 @@ class H(BaseHTTPRequestHandler):
                 # We are a cosigner iff our pubkey is in cosigners
                 if PK not in block.cosigners:
                     return self._json(400, {'error': 'not a cosigner'})
-                # Build a tentative state where we add OUR signature then validate
-                ok, why = validate(STATE, block) if False else (True, 'provisional')
-                # The real check: structural rules without the signature set yet complete.
-                # We sign the digest; the final validator will check signatures.
+                # Check it against OUR state, and check the author really signed it,
+                # before we add our name. Our signature is a statement about what we
+                # verified, so it cannot be given away on request.
+                ok, why = validate(STATE, block, signature_check='author')
+                if not ok:
+                    return self._json(400, {'error': why})
+                ok, why = _claim_position(block)
+                if not ok:
+                    return self._json(409, {'error': why})
                 sig = SK.sign(block.digest())
                 return self._json(200, {'signature': sig.hex(), 'pubkey': PK_HEX})
+
+        if self.path == '/equivocate':
+            # Deliberately sign two different blocks at one position, so the
+            # verifiers below have something real to convict. Refused unless
+            # this node was started with DARMIYAN_BYZANTINE=1.
+            if not BYZANTINE:
+                return self._json(403, {'error': 'this node does not equivocate'})
+            with LOCK:
+                if STATE is None:
+                    return self._json(503, {'error': 'no state yet'})
+                before = (STATE.height, STATE.head, MY_EPOCH, dict(STATE.seq))
+                try:
+                    b1 = build_block(TURN, [payload.get('a', 'the parcel arrived').encode()])
+                    # rewind the author's own counters so the second block lands
+                    # at exactly the same position as the first
+                    globals()['MY_EPOCH'] = before[2]
+                    b2 = build_block(TURN, [payload.get('b', 'the parcel never arrived').encode()])
+                except ValueError as e:
+                    return self._json(400, {'error': str(e)})
+                return self._json(200, {'a': b1.to_wire(), 'b': b2.to_wire()})
+
+        if self.path == '/fraud':
+            # Two blocks in, a culprit out. No chain, no state, no replay.
+            try:
+                b1 = Block.from_wire(payload['a'])
+                b2 = Block.from_wire(payload['b'])
+            except Exception as e:
+                return self._json(400, {'error': f'bad block: {e}'})
+            return self._json(200, fraud.check(b1, b2))
 
         if self.path == '/submit':
             # peer (or self) submits a fully-signed block
@@ -218,7 +279,10 @@ class H(BaseHTTPRequestHandler):
                 consumes_hex = payload.get('consumes', '00'*32)
                 consumes = bytes.fromhex(consumes_hex)
                 produces_commit = payload.get('produces_commit', False)
-                block = build_block(event_type, events, consumes=consumes, produces_commit=produces_commit)
+                try:
+                    block = build_block(event_type, events, consumes=consumes, produces_commit=produces_commit)
+                except ValueError as e:
+                    return self._json(400, {'error': str(e)})
                 got_peer = collect_peer_signature(block)
                 if not got_peer:
                     return self._json(502, {'error': 'peer did not co-sign'})
