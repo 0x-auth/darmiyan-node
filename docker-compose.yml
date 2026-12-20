@@ -1,0 +1,35 @@
+services:
+  alice:
+    build: .
+    environment:
+      DARMIYAN_NAME: alice
+      DARMIYAN_PORT: 7777
+      DARMIYAN_PEER_URL: http://bob:7777
+      DARMIYAN_KEY_DIR: /data
+    volumes:
+      - alice_data:/data
+    ports:
+      - "7701:7777"
+    networks:
+      - darmiyan
+
+  bob:
+    build: .
+    environment:
+      DARMIYAN_NAME: bob
+      DARMIYAN_PORT: 7777
+      DARMIYAN_PEER_URL: http://alice:7777
+      DARMIYAN_KEY_DIR: /data
+    volumes:
+      - bob_data:/data
+    ports:
+      - "7702:7777"
+    networks:
+      - darmiyan
+
+volumes:
+  alice_data:
+  bob_data:
+
+networks:
+  darmiyan:
